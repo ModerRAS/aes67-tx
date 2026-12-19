@@ -1,0 +1,15 @@
+[package]
+name = "aes67-tx"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "AES67 audio transmitter library: PTP-locked RTP pacing, L16/L24, SDP/SAP and a sample-clock servo"
+repository = "https://github.com/ModerRAS/aes67-tx"
+readme = "README.md"
+keywords = ["aes67", "audio", "rtp", "ptp", "ravenna"]
+categories = ["multimedia::audio", "network-programming"]
+publish = false
+
+[lib]
+name = "aes67_tx"
+path = "src/lib.rs"
