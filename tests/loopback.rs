@@ -341,6 +341,93 @@ fn locks_streams_l24_rtp_and_stops_cleanly() {
 }
 
 #[test]
+fn tuned_cushion_catch_up_and_lead_stream_cleanly() {
+    let (mut config, _gm, sink) = loopback_config(1);
+    config.cushion_ms = Some(2);
+    config.catch_up_ms = Some(1);
+    config.send_lead_us = Some(250);
+    sink.set_nonblocking(true).unwrap();
+    let mut sender = Sender::new(config).expect("loopback PTP master should lock");
+    assert_eq!(
+        sender.poll_event().map(|event| event.kind),
+        Some(EventKind::Started)
+    );
+
+    let block = vec![0.25_f32; 480];
+    let mut received: Vec<Vec<u8>> = Vec::new();
+    let mut buffer = [0_u8; 2048];
+    let mut drain = |sink: &UdpSocket| {
+        while let Ok(size) = sink.recv(&mut buffer) {
+            received.push(buffer[..size].to_vec());
+        }
+    };
+    let started = Instant::now();
+    for index in 0..20_u64 {
+        let due = started + Duration::from_millis(index * 10);
+        while Instant::now() < due {
+            thread::sleep(Duration::from_micros(200));
+            drain(&sink);
+        }
+        sender
+            .submit(index * 480, &block)
+            .expect("ring has room for a 10 ms block");
+        drain(&sink);
+    }
+    let tail = Instant::now() + Duration::from_millis(80);
+    while Instant::now() < tail {
+        thread::sleep(Duration::from_millis(2));
+        drain(&sink);
+    }
+
+    assert!(
+        received.len() >= 240,
+        "expected about 280 packets over the short run, got {}",
+        received.len()
+    );
+    let mut first: Option<(u16, u32)> = None;
+    let mut audio_packets = 0_usize;
+    for (index, packet) in received.iter().enumerate() {
+        assert_eq!(packet.len(), 12 + 48 * 3, "packet {index} size");
+        assert_eq!(packet[0] & 0xf0, 0x80, "RTP version");
+        assert_eq!(packet[1] & 0x7f, 96, "payload type");
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        if let Some((last_sequence, last_timestamp)) = first {
+            assert_eq!(
+                sequence,
+                last_sequence.wrapping_add(1),
+                "sequence at {index}"
+            );
+            assert_eq!(
+                timestamp.wrapping_sub(last_timestamp),
+                48,
+                "timestamp at {index}"
+            );
+        }
+        first = Some((sequence, timestamp));
+        let payload = &packet[12..];
+        if payload.iter().any(|&byte| byte != 0) {
+            audio_packets += 1;
+            for frame in payload.as_chunks::<3>().0 {
+                assert_eq!(frame, &[0x20, 0x00, 0x00], "L24 at packet {index}");
+            }
+        }
+    }
+    assert!(audio_packets >= 190, "got {audio_packets} audio packets");
+    let counters = sender.counters();
+    assert_eq!(counters.errors, 0);
+    assert_eq!(counters.dropped, 0);
+    assert_eq!(counters.late, 0);
+    assert_eq!(counters.locked, 1);
+    assert!(counters.silent > 0);
+    sender.stop(Duration::from_secs(2)).expect("worker joins");
+    assert_eq!(
+        sender.poll_event().map(|event| event.kind),
+        Some(EventKind::StopComplete)
+    );
+}
+
+#[test]
 fn explicit_hardware_timestamping_is_unavailable_at_start() {
     let mut config = Config::new(1);
     config.timestamp_mode = TimestampMode::Hardware;

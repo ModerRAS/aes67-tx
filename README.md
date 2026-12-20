@@ -23,7 +23,7 @@ grandmaster.
 | Transport | IPv4 unicast or multicast RTP; AF41 DSCP marking |
 | Clocking | PTPv2 slave-only follower (two-step Sync/Follow_Up, end-to-end Delay_Req); software timestamps |
 | Discovery | SDP via API, optional RFC 2974 SAP (IPv4, TTL 255, port 9875) |
-| Pacing | Absolute PTP media-clock grid, 4 ms catch-up budget (max 4 slots), 4 ms consume cushion, send lead up to 2 ms, `LowLatency` spin or `Standard` timer wake |
+| Pacing | Absolute PTP media-clock grid, configurable consume cushion, catch-up budget and send lead (defaults: 4 slots, 4 ms budget, `min(slot, 2 ms)` lead), `LowLatency` spin or `Standard` timer wake |
 | Sample clock | PI servo on ring level, +/-200 ppm, 500-slot window, fractional drain (inert at 4 ms ptime) |
 
 Not implemented: sampling rates other than 48 kHz, packet times other than 1/4 ms,
@@ -81,8 +81,10 @@ observe the result. A `JOIN_TIMEOUT` leaves the sender alive for a retry.
 - `Config` - complete session description with validated fields, `Config::new(channels)`,
   `validate()` and builder helper `with_name`.
   - Defaults: one channel, 48 kHz, L24, 1 ms, `239.69.0.1:5004`, TTL 32, payload
-    type 96, 100 ms ring, `min(10 ms, ring)` prebuffer, 8 s lock timeout, PTP
-    domain 0, SAP off, `LowLatency` pacing, servo on, diagnostics off.
+    type 96, 100 ms ring, `min(10 ms, ring)` prebuffer, four-slot cushion
+    (4 ms at 1 ms ptime), 4 ms catch-up budget, legacy send lead, 8 s lock
+    timeout, PTP domain 0, SAP off, `LowLatency` pacing, servo on, diagnostics
+    off.
   - `inputs` / `channel_map` / `labels` default to identity stereo/CH1..CHn.
   - Empty `flows` plans balanced flows automatically: multicast groups are
     `destination + k` on one even port; unicast destinations share the address
@@ -140,6 +142,9 @@ See `cargo doc --open` for field-level documentation.
 | `timestamp_mode` | `Auto` | Software only; `Hardware` fails at start |
 | `buffer_ms` | 100 | Ring capacity 8..=1024 ms |
 | `prebuffer_ms` | `None` -> `min(10, buffer_ms)` | Prebuffer; zero or longer than ring/min(1000, buffer_ms) rejected |
+| `cushion_ms` | `None` (legacy four slots: 4 ms at 1 ms ptime, 16 ms at 4 ms ptime) | Consume-gate cushion in ms, rounded up to whole packet slots (minimum one slot); must leave room for one packet in the ring |
+| `catch_up_ms` | `None` -> `cushion_ms`, or 4 ms when the cushion is `None` | Late-wake catch-up budget in ms, floored to slots and capped by the resolved cushion; `0` sends only the current slot |
+| `send_lead_us` | `None` -> `min(slot, 2 ms)` (1 ms at 1 ms ptime, 2 ms at 4 ms ptime) | Early send lead in microseconds, `0..=slot`; `0` sends on the grid instant |
 | `lock_timeout_ms` | 8000 | Startup lock timeout 100..=120000 ms |
 | `ptp` | `ptp::Config::default()` | Follower domain/interface/multicast/unicast master/ports; see below |
 | `holdover_ms` | 0 | 0 (stop on PTP loss) or 1000..=3000 ms on the last fit |
@@ -201,19 +206,34 @@ parentheses; explicit `Config` fields remain the baseline):
   zero-filled; a late/duplicate block is trimmed at the producer cursor. A
   block that does not fit leaves the cursor untouched; a jump farther than the
   whole ring re-anchors the cursor once and is refused, so the next block lands.
-* After the prebuffer gate opens, consumption is held for four additional slots
-  (`4 ms` at 1 ms ptime). With 10 ms host blocks the working ring level is
-  192-672 frames and the send path carries a fixed 4 ms cushion.
-* A wake sends at most the newest slots that fit a 4 ms catch-up budget
-  (max 4 slots). Older excess is dropped and sequence/timestamp jump by the
-  same number of slots; sequences wrap modulo 2^16.
-* Every packet leaves up to 2 ms before its grid instant (1 ms at 1 ms ptime,
-  2 ms at 4 ms ptime). The timestamp, not the send instant, carries the sample
-  position, so the lead does not add playout latency.
+* After the prebuffer gate opens, consumption is held for the resolved cushion
+  slots (`cushion_ms`, rounded up, at least one slot; default four slots =
+  4 ms at 1 ms ptime, 16 ms at 4 ms ptime). With 10 ms host blocks the working
+  ring level is `cushion * 48 .. cushion * 48 + 480` frames (192-672 frames at
+  the default). Raising the cushion raises latency 1:1 and its late-wake
+  tolerance; lower it only as far as the host's wake jitter allows.
+* The default 1 ms profile budgets 10 ms producer block + 4 ms cushion + 1 ms
+  send lead = 15 ms from app buffer to wire. All three sender-side terms are
+  now configurable (`cushion_ms`, `catch_up_ms`, `send_lead_us`); the producer
+  block size belongs to the host. Example: `cushion_ms = Some(2)`,
+  `catch_up_ms = Some(1)`, `send_lead_us = Some(250)` shortens the sender's
+  cushion and lead while keeping validation and the servo target in step.
+* A late wake sends at most the newest slots that fit the resolved catch-up
+  budget (`catch_up_ms`; `None` follows `cushion_ms`, with the legacy 4 ms
+  budget when the cushion is `None`). The budget is floored to whole slots and
+  never exceeds the resolved cushion in slots; `0` disables extra catch-up.
+  Older excess is dropped and sequence/timestamp jump by the same number of
+  slots; sequences wrap modulo 2^16.
+* Every packet leaves up to the resolved send lead before its grid instant
+  (`send_lead_us`; `None` keeps 1 ms at 1 ms ptime or 2 ms at 4 ms ptime, an
+  explicit value must be `0..=slot`). The timestamp, not the send instant,
+  carries the sample position, so the lead does not add playout latency.
 * Sample-clock servo (1 ms profile only): a PI loop holds the mean ring level
-  on the 192-672 frame band by draining at up to +/-200 ppm with a fractional
-  read position; zero correction is bit-identical to the plain integer drain.
-  It is inert at 4 ms ptime. `clock_servo = false` disables only resampling.
+  on the steady-state band for the resolved cushion, `cushion*48 ..
+  cushion*48 + 480` (432 midpoint frame target at the default, sampled mean
+  456), by draining at up to +/-200 ppm with a fractional read position; zero
+  correction is bit-identical to the plain integer drain. It is inert at 4 ms
+  ptime. `clock_servo = false` disables only resampling.
 * `pacing = Standard` waits on a Windows high-resolution waitable timer without
   spinning; `LowLatency` spins on QPC through the slot (and uses the timer for
   coarse 4 ms slots). The worker requests MMCSS Pro Audio priority on Windows
@@ -308,8 +328,12 @@ extraction.
   **not** part of this library: this repository is the safe Rust core. The
   NativeSpatialPipe module was left untouched; wiring NativeSpatialPipe to this
   crate as its transport dependency is a separate integration step.
-- Wire behaviour, timing constants, protocol defaults and validation rules were
-  kept 1:1. Intentional surface changes when adopting the library:
+-- Wire behaviour, protocol defaults and validation rules were kept 1:1 for the
+  default 1 ms profile. The latency controls (`cushion_ms`, `catch_up_ms`,
+  `send_lead_us`) are now public `Config` fields whose defaults reproduce that
+  profile (four-slot cushion, 4 ms catch-up budget, `min(slot, 2 ms)` lead).
+  Explicit cushions are rounded up to whole packet slots. Intentional surface
+  changes when adopting the library:
   - crate/module names: `nsp_aes67` -> `aes67-tx` / `aes67_tx`; the private
     `session` module and C ABI are replaced by `Config` + `Sender`;
   - default SDP device name is `aes67-tx` instead of `NativeSpatial Pipe AES67`

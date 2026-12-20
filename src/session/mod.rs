@@ -1,42 +1,46 @@
 //! AES67 send session: RTP pacing on a PTP-anchored media clock.
 //!
-//! # Latency budget: 15 ms from app buffer to wire
+//! # Latency model and tuning
 //!
-//! Pinned by `the_latency_budget_adds_up_to_fifteen_ms`; changing any row moves
-//! the budget and the test fails on purpose.
+//! The sender-side latency is the sum of the producer's block quantization, the
+//! configured ring cushion and the configured send lead:
 //!
-//! | stage | value | where |
+//! | stage | default | configured by |
 //! | --- | --- | --- |
-//! | producer block quantization | 10 ms | typical host hands the sender 480-frame blocks |
-//! | ring cushion | 4 ms | `CONSUME_DELAY_SLOTS`, held by the consume gate |
-//! | send lead | 1 ms (min(slot, 2 ms)) | `LEAD_NS_MAX`, every packet leaves early |
+//! | producer block quantization | typical host gives 10 ms (480 frames) | the producer, not the sender |
+//! | ring cushion | 4 slots: 4 ms at 1 ms ptime, 16 ms at 4 ms ptime | `Config::cushion_ms` (`None` keeps the legacy 4 slots) |
+//! | send lead | one slot, capped at 2 ms (1 ms at 1 ms ptime) | `Config::send_lead_us` (`None` keeps the legacy policy) |
 //!
-//! The first row is the producer's block size, not something the sender can shrink;
-//! the other two are the sender's own late-tolerance.
+//! The default 1 ms profile therefore budgets 10 + 4 + 1 = 15 ms from app buffer
+//! to wire; a different cushion, lead or producer block moves that total. The
+//! sender's share is configurable, but its parameters stay coupled:
 //!
-//! # Parameters that look tunable but are coupled to the budget
-//!
-//! * `CONSUME_DELAY_SLOTS = 4` - how many slots the consume gate waits after the
-//!   producer fills a block. This is THE cushion: while the ring holds more than
-//!   one packet the sender can wake late and still put the packet on the wire at
-//!   its own timestamp. Raising it raises latency 1:1; lowering it clips exactly
-//!   the wake lateness the cushion was meant to absorb.
-//! * `CATCH_UP_SLOTS_MAX = 4` / `CATCH_UP_BUDGET_NS = 4 ms` - how many slots one
-//!   wake may still send after being late, before the rest are dropped as
-//!   `dropped_slots`. Bounded by the cushion, not by the latency budget: inside
-//!   4 ms the ring still has the packet, so catching up keeps the stream on time.
-//!   Past 4 ms the packets on the wire are genuinely late and only the receiver's
-//!   jitter buffer can save them, so bursting more would just push expired audio
-//!   at a receiver that then has to drop it anyway.
-//! * `LEAD_NS_MAX = 2 ms` - each packet is sent up to this early so a late wake
-//!   still lands inside its slot (1 ms at 1 ms ptime, 2 ms at 4 ms ptime).
-//! * prebuffer gate = one host block (480 frames) - consumption only starts once a
-//!   whole block exists, which is what makes the gate close on block boundaries
-//!   instead of dribbling packets.
-//! * `clock_servo`: `KP = 0.5`, `KI = 0.01`, `WINDOW_SLOTS = 500`,
-//!   `PPM_LIMIT = 200`, target level 456 frames (see `clock_servo.rs`). The level
-//!   is sampled once per consumed slot and the PI output moves the consume rate, so
-//!   the ring follows the host's sample clock instead of drifting off the PTP grid.
+//! * **cushion** - how many slots the consume gate waits after `prebuffer` is
+//!   reached (`Config::cushion_ms`, rounded up to whole slots, at least one). It
+//!   is the late-wake tolerance: raising it raises latency 1:1; lowering it clips
+//!   the wake lateness it was meant to absorb. It must leave room for one packet
+//!   in the PCM ring, and in steady state the producer also needs room for its
+//!   host block above the cushion.
+//! * **catch-up** - how many extra slots one late wake may still send before the
+//!   rest are dropped as `dropped_slots` (`Config::catch_up_ms`; `None` follows the
+//!   cushion; `0` keeps only the current slot). It is bounded by the resolved
+//!   cushion, because audio older than the cushion is genuinely late. A larger
+//!   cushion permits a correspondingly larger burst for the receiver to accept or
+//!   drop.
+//! * **send lead** - how far ahead of its grid instant each packet may leave
+//!   (`Config::send_lead_us`; `None` keeps `min(slot, 2 ms)`; `0` sends on the
+//!   grid). It moves arrival earlier, not the RTP timestamp, and must not exceed
+//!   one slot.
+//! * **prebuffer gate** (`Config::prebuffer_ms`) opens when the ring first reaches
+//!   the configured level (default `min(10 ms, buffer_ms)`), closing the gate on a
+//!   whole producer block rather than dribbling packets.
+//! * **clock servo**: `KP = 0.5`, `KI = 0.01`, `WINDOW_SLOTS = 500`,
+//!   `PPM_LIMIT = 200`. Its target is the midpoint of the steady-state band for
+//!   the resolved cushion on the 1 ms profile: cushion frames plus half a 480-frame
+//!   host block (432 frames at the 4 ms default, sampled-mean target 456). The
+//!   level is sampled once per consumed slot and the PI output moves the consume
+//!   rate, so the ring follows the host sample clock instead of drifting off the
+//!   PTP grid. The servo stays inert at 4 ms ptime.
 //!
 //! # Diagnostics and measurement switches
 //!
@@ -169,6 +173,12 @@ pub struct Config {
     pub name: String,
     pub capacity: usize,
     pub prebuffer: usize,
+    /// Slots the consume gate waits after the prebuffer gate opens.
+    pub cushion_slots: u32,
+    /// Extra slots one late wake may catch up beyond its current slot.
+    pub catch_up_slots: u32,
+    /// How far ahead of its grid instant each packet may leave, in ns.
+    pub lead_ns: i128,
     pub ptp: ptp::Config,
     pub mode: TimestampMode,
     pub lock_timeout: Duration,
@@ -486,32 +496,26 @@ impl Session {
     }
 }
 
-/// Converts a time budget into the number of grid slots one wake-up may send
-/// before dropping the rest. A fixed slot count is ptime-dependent: 8 slots is
-/// 8 ms at 1 ms ptime but 32 ms at 4 ms, a burst large enough to overflow the
-/// ASIO host buffer. Bounding the burst in real time keeps it constant.
-pub(crate) fn catch_up_slots(slot_period_ns: i128, budget_ns: i128) -> u32 {
-    (budget_ns / slot_period_ns.max(1)).clamp(1, i128::from(CATCH_UP_SLOTS_MAX)) as u32
+/// Converts a time budget into the number of extra grid slots one wake-up may
+/// send before dropping the rest, never more than the resolved cushion in
+/// slots. A budget in real time stays meaningful across packet times; zero
+/// means only the current slot is sent and every older due slot is dropped.
+pub(crate) fn catch_up_slots(slot_period_ns: i128, budget_ns: i128, cushion_slots: u32) -> u32 {
+    let slots = budget_ns.max(0) / slot_period_ns.max(1);
+    slots.clamp(0, i128::from(cushion_slots)) as u32
 }
 
-/// Local policy, not an AES67 requirement. The protocol fixes what a packet means
-/// (RTP timestamps on a PTP media clock) and puts recovery on the receiver, so
-/// nothing standard says how much a sender may burst after waking late; Dante and
-/// RAVENNA style senders simply send the backlog and let the receiver's jitter
-/// buffer absorb it.
-///
-/// The window is deliberately the same 4 ms the consume cushion holds
-/// (`CONSUME_DELAY_SLOTS`): a wake that late is covered by the cushion, so the
-/// audio leaves as a short burst instead of being discarded here. A receiver whose
-/// buffer cannot take four 1 ms packets drops them itself, and that is the outcome
-/// we prefer: losing audio at the receiver because its buffer overflowed beats
-/// losing it at the sender while the receiver still had room.
-const CATCH_UP_SLOTS_MAX: u32 = 4;
-
-/// Catch-up budget: 4 ms of audio, matching the cushion above. Slots beyond the
-/// batch are dropped by `Grid::due` and counted in `dropped_slots`.
-const CATCH_UP_BUDGET_NS: i128 = 4_000_000;
-
+// Local policy, not an AES67 requirement. The protocol fixes what a packet means
+// (RTP timestamps on a PTP media clock) and puts recovery on the receiver, so
+// nothing standard says how much a sender may burst after waking late; Dante and
+// RAVENNA style senders simply send the backlog and let the receiver's jitter
+// buffer absorb it.
+//
+// The batch may reach back at most as far as the resolved cushion: a wake that
+// late still finds the packets in the ring, so the audio leaves as a short
+// burst instead of being discarded here. A larger cushion therefore permits a
+// larger burst; a receiver whose buffer cannot take it drops the excess itself,
+// which still beats losing audio at the sender while the receiver had room.
 /// How far ahead of its own grid instant a packet is sent. The RTP timestamp,
 /// not the send instant, carries the sample position, so the lead spends no
 /// playout latency: it only moves each arrival earlier, which is exactly the
@@ -526,6 +530,30 @@ pub(crate) fn lead_ns(slot_period_ns: i128) -> i128 {
 
 /// Longest lead any ptime gets: two milliseconds.
 const LEAD_NS_MAX: i128 = 2_000_000;
+
+/// Default cushion when `Config::cushion_ms` is `None`: four packet slots
+/// (4 ms at 1 ms ptime, 16 ms at 4 ms ptime), as before tuning existed.
+pub(crate) const DEFAULT_CUSHION_SLOTS: u32 = 4;
+
+/// Resolves `Config::cushion_ms` into whole packet slots, rounded up with a
+/// minimum of one slot. `None` keeps the legacy four-slot cushion.
+pub(crate) fn cushion_slots(slot_period_ns: i128, cushion_ms: Option<u32>) -> u32 {
+    let Some(ms) = cushion_ms else {
+        return DEFAULT_CUSHION_SLOTS;
+    };
+    let period = slot_period_ns.max(1);
+    let slots = (i128::from(ms) * NS_PER_MS + period - 1) / period;
+    slots.clamp(1, i128::from(u32::MAX)) as u32
+}
+
+/// Resolves `Config::send_lead_us`: `None` keeps the legacy `min(slot, 2 ms)`
+/// policy, an explicit value is microseconds converted to nanoseconds.
+pub(crate) fn resolve_send_lead_ns(slot_period_ns: i128, send_lead_us: Option<u32>) -> i128 {
+    match send_lead_us {
+        Some(us) => i128::from(us) * 1_000,
+        None => lead_ns(slot_period_ns),
+    }
+}
 
 /// Spin budget for the final approach to a packet deadline. Windows rounds a
 /// relative waitable timer up by roughly the system timer tick (~0.5 ms on the
@@ -968,6 +996,7 @@ impl Network {
             self.outputs.len(),
             run.config.timing,
             run.config.clock_servo,
+            run.config.cushion_slots,
         );
         stream.version = 0;
         // 0 (the default) means no holdover: losing the reference stops RTP in
@@ -985,14 +1014,13 @@ impl Network {
         // system, AV scan on a redirected file), and on the pacer thread that
         // stall shows up as dropped slots and audible gaps.
         let diagnostics = DiagSink::start(diagnostic);
-        // Fixed budget: an override could put seconds of stale audio on the wire.
-        let max_catch_up = catch_up_slots(run.config.timing.slot_period_ns(), CATCH_UP_BUDGET_NS);
+        let max_catch_up = run.config.catch_up_slots;
         let pacer = pacer::Pacer::new();
         let slot_period_ns = run.config.timing.slot_period_ns();
         // Every packet goes out up to this far ahead of its own grid instant, so
         // a wake-up that is late still lands inside the slot instead of turning
         // into a catch-up burst of already expired packets.
-        let lead = lead_ns(slot_period_ns);
+        let lead = run.config.lead_ns;
         // Pacing profiles: lowLatency spins through the whole packet interval
         // (below one packet time the timer alone cannot hold p99), standard
         // sleeps on the high-resolution timer and spends no CPU spinning.
@@ -1391,17 +1419,16 @@ impl Network {
         let len = samples * run.config.channels;
         let silent = {
             let mut audio = lock(&run.audio);
-            // Open the gate on a full host block, then hold consumption for
-            // CONSUME_DELAY_SLOTS more slots. The producer delivers 480-frame
-            // (10 ms) blocks and consumption drains one packet per slot, so
-            // starting 4 ms after the block arrives leaves 192 frames (4 ms)
-            // in the ring at every block boundary: the level then runs 192-672
-            // frames instead of 0-480, i.e. the send path carries a deliberate
-            // 4 ms of cushion that jitter cannot eat and a clock servo can
-            // regulate against.
+            // Open the gate when the configured prebuffer is present, then
+            // hold consumption for the configured cushion slots. Consumption
+            // then drains one packet per slot. With the default four slots and
+            // 480-frame (10 ms) host blocks, consumption starts 4 ms after the
+            // block arrives, leaving 192 frames in the ring at every block
+            // boundary and holding a 192-672 frame working level: deliberate
+            // cushion for wake jitter and a clock-servo reference.
             if !stream.prebuffered && audio.ring.frames() >= run.config.prebuffer {
                 stream.prebuffered = true;
-                stream.consume_delay = CONSUME_DELAY_SLOTS;
+                stream.consume_delay = run.config.cushion_slots;
             }
             if stream.prebuffered && stream.consume_delay > 0 {
                 stream.consume_delay -= 1;
@@ -1524,12 +1551,6 @@ fn duration_ns(duration: Duration) -> i128 {
 fn stream_timestamp(run: &Run, slot: i128) -> u32 {
     run.config.timing.timestamp(slot)
 }
-/// Slots consumption is held back after the gate opens: 4 ms at 1 ms ptime.
-/// With 480-frame (10 ms) host blocks this leaves one 4 ms packet worth of
-/// audio in the ring at every block boundary (192 frames), so the working
-/// level is 192-672 frames and the send path carries a deliberate 4 ms.
-pub(crate) const CONSUME_DELAY_SLOTS: u32 = 4;
-
 const WAKE_BUCKET_US: u64 = 10;
 const WAKE_BUCKETS: usize = 1201; // 0-12 ms, with the last bucket including larger delays.
 
@@ -1715,8 +1736,8 @@ struct Stream {
     last_fit: Option<ClockFit>,
     grid: Grid,
     prebuffered: bool,
-    /// Slots still to skip before consumption starts: the 4 ms that turns a
-    /// gate into a working level (see CONSUME_DELAY_SLOTS).
+    /// Slots still to skip before consumption starts: the configured cushion
+    /// that turns the prebuffer gate into a working level.
     consume_delay: u32,
     /// Media-clock lock: trims the frames drained per slot so the ring level
     /// follows the host sample clock instead of drifting away from it.
@@ -1728,7 +1749,13 @@ struct Stream {
     io_streak: Vec<u32>,
 }
 impl Stream {
-    fn new(channels: usize, flows: usize, timing: PacketTiming, clock_servo: bool) -> Self {
+    fn new(
+        channels: usize,
+        flows: usize,
+        timing: PacketTiming,
+        clock_servo: bool,
+        cushion_slots: u32,
+    ) -> Self {
         Self {
             source: None,
             pacing: PacingMetrics::new(),
@@ -1744,6 +1771,7 @@ impl Stream {
                 channels,
                 timing.sample_rate(),
                 clock_servo,
+                cushion_slots,
             ),
             samples: vec![0.0; channels * timing.samples_per_packet() as usize],
             descriptions: Vec::new(),
@@ -1768,6 +1796,9 @@ mod tests {
             name: "test".into(),
             capacity: 48,
             prebuffer: 48,
+            cushion_slots: 4,
+            catch_up_slots: 4,
+            lead_ns: 1_000_000,
             mode: TimestampMode::Auto,
             ptp: ptp::Config {
                 domain: 0,
@@ -1841,50 +1872,56 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_plus_the_four_slot_delay_holds_192_to_672_frames() {
+    fn the_configured_cushion_sets_the_working_band() {
         // Mirrors send_interval's gate: open on a full 480-frame block, hold
-        // consumption for CONSUME_DELAY_SLOTS slots, then drain one packet per
-        // slot. The steady-state level must sit between 192 and 672 frames.
+        // consumption for the configured number of slots, then drain one packet
+        // per slot. The steady-state band is cushion*48 .. cushion*48 + 480.
         use crate::rtp::ring::Ring;
         let samples = 48usize;
         let block = 480usize;
-        let mut ring = Ring::new(1440, 1);
-        let mut prebuffered = false;
-        let mut delay = 0u32;
-        let feed = vec![0.25f32; block];
-        let mut out = vec![0.0f32; samples];
-        let mut first = 0u64;
-        let mut low = usize::MAX;
-        let mut high = 0usize;
-        for slot in 0..400usize {
-            if slot % 10 == 0 {
-                assert!(ring.copy(first, &feed, 1, &[0]).is_some());
-                first += block as u64;
+        for cushion_slots in [1u32, 2, 4, 8, 12] {
+            let mut ring = Ring::new(4096, 1);
+            let mut prebuffered = false;
+            let mut delay = 0u32;
+            let feed = vec![0.25f32; block];
+            let mut out = vec![0.0f32; samples];
+            let mut first = 0u64;
+            let mut low = usize::MAX;
+            let mut high = 0usize;
+            for slot in 0..400usize {
+                if slot % 10 == 0 {
+                    assert!(ring.copy(first, &feed, 1, &[0]).is_some());
+                    first += block as u64;
+                    if slot >= 100 {
+                        // Peak is the level just after a block lands, before that
+                        // slot's packet is taken.
+                        high = high.max(ring.frames());
+                    }
+                }
+                if !prebuffered && ring.frames() >= block {
+                    prebuffered = true;
+                    delay = cushion_slots;
+                }
+                if prebuffered && delay > 0 {
+                    delay -= 1;
+                } else if prebuffered {
+                    assert!(
+                        !ring.consume(&mut out),
+                        "the ring starved at {cushion_slots} slots"
+                    );
+                }
                 if slot >= 100 {
-                    // Peak is the level just after a block lands, before that
-                    // slot's packet is taken.
-                    high = high.max(ring.frames());
+                    low = low.min(ring.frames());
                 }
             }
-            if !prebuffered && ring.frames() >= block {
-                prebuffered = true;
-                delay = CONSUME_DELAY_SLOTS;
-            }
-            if prebuffered && delay > 0 {
-                delay -= 1;
-            } else if prebuffered {
-                assert!(!ring.consume(&mut out), "the ring starved");
-            }
-            if slot >= 100 {
-                low = low.min(ring.frames());
-            }
+            let expected_low = cushion_slots as usize * samples;
+            assert_eq!(low, expected_low, "trough at {cushion_slots} slots");
+            assert_eq!(high, expected_low + block, "peak at {cushion_slots} slots");
         }
-        assert_eq!(low, 192, "the 4 ms cushion is not held: {low}");
-        assert_eq!(high, 672, "the working level is wrong: {high}");
     }
 
     #[test]
-    fn a_packet_goes_out_at_most_two_ms_before_its_slot() {
+    fn the_default_send_lead_is_capped_at_two_ms_before_the_slot() {
         // 1 ms ptime: the slot itself is the bound, so a lead never reaches into
         // the next slot and packets still leave in order.
         assert_eq!(lead_ns(1_000_000), 1_000_000);
@@ -1894,33 +1931,60 @@ mod tests {
         // Hostile or degenerate periods stay inside the cap and stay positive.
         assert_eq!(lead_ns(10_000_000), 2_000_000);
         assert_eq!(lead_ns(1), 1);
+        // An explicit lead replaces the policy, down to sending on the grid.
+        assert_eq!(resolve_send_lead_ns(1_000_000, Some(500)), 500_000);
+        assert_eq!(resolve_send_lead_ns(1_000_000, Some(0)), 0);
+        assert_eq!(resolve_send_lead_ns(4_000_000, Some(3_500)), 3_500_000);
+        assert_eq!(resolve_send_lead_ns(4_000_000, None), 2_000_000);
     }
 
     #[test]
-    fn catch_up_budget_bounds_the_burst_in_time_not_slots() {
+    fn catch_up_budget_is_bounded_by_time_and_cushion_slots() {
         // 2 ms budget is two 1 ms slots.
-        assert_eq!(catch_up_slots(1_000_000, 2_000_000), 2);
+        assert_eq!(catch_up_slots(1_000_000, 2_000_000, 4), 2);
         // At 4 ms ptime the same budget is a single slot, not a 32 ms burst.
-        assert_eq!(catch_up_slots(4_000_000, 2_000_000), 1);
-        // Shorter slots are capped by the 4 ms catch-up window, not by the budget.
-        assert_eq!(catch_up_slots(125_000, 2_000_000), 4);
+        assert_eq!(catch_up_slots(4_000_000, 4_000_000, 4), 1);
+        assert_eq!(catch_up_slots(4_000_000, 2_000_000, 4), 0);
+        // The batch never reaches past the resolved cushion.
+        assert_eq!(catch_up_slots(125_000, 2_000_000, 4), 4);
+        assert_eq!(catch_up_slots(1_000_000, 20_000_000, 4), 4);
+        assert_eq!(catch_up_slots(1_000_000, 4_000_000, 12), 4);
+        // A zero or sub-slot budget disables extra catch-up slots.
+        assert_eq!(catch_up_slots(1_000_000, 0, 4), 0);
+        assert_eq!(catch_up_slots(1_000_000, 500_000, 4), 0);
         // Hostile or degenerate periods stay bounded.
-        assert_eq!(catch_up_slots(1, 20_000_000), 4);
-        assert_eq!(catch_up_slots(0, 2_000_000), 4);
-        assert_eq!(catch_up_slots(1_000_000, 1), 1);
+        assert_eq!(catch_up_slots(1, 20_000_000, 4), 4);
+        assert_eq!(catch_up_slots(0, 2_000_000, 4), 4);
     }
 
-    /// The latency target is 15 ms mouth-to-wire, composed of the host's 480-frame
-    /// capture block (10 ms), the consume cushion (CONSUME_DELAY_SLOTS slots) and
-    /// the send lead. Changing any of the three moves the budget, so this test
-    /// fails instead of letting the sum drift silently.
     #[test]
-    fn the_latency_budget_adds_up_to_fifteen_ms() {
+    fn the_latency_budget_follows_the_configured_cushion_and_lead() {
         const CAPTURE_BLOCK_MS: i128 = 10; // host raw tap, 480 frames at 48 kHz
-        let cushion_ms = i128::from(CONSUME_DELAY_SLOTS);
-        let lead_ms = lead_ns(NS_PER_MS) / NS_PER_MS;
-        assert_eq!(CAPTURE_BLOCK_MS + cushion_ms + lead_ms, 15);
-        assert_eq!(cushion_ms, i128::from(CATCH_UP_SLOTS_MAX));
+        let default_cushion_slots = cushion_slots(NS_PER_MS, None);
+        assert_eq!(default_cushion_slots, DEFAULT_CUSHION_SLOTS);
+        let lead_ms = resolve_send_lead_ns(NS_PER_MS, None) / NS_PER_MS;
+        assert_eq!(
+            CAPTURE_BLOCK_MS + i128::from(default_cushion_slots) + lead_ms,
+            15
+        );
+        // Lowering the cushion cuts the total by the same amount, down to one
+        // slot; the sender-side terms are no longer pinned to 4 + 1 ms.
+        let lower = cushion_slots(NS_PER_MS, Some(2));
+        assert_eq!(lower, 2);
+        assert_eq!(CAPTURE_BLOCK_MS + i128::from(lower) + lead_ms, 13);
+        let minimum = cushion_slots(NS_PER_MS, Some(1));
+        assert_eq!(minimum, 1);
+        // A 5 ms cushion rounds up to whole 1 ms slots, and 4 ms ptime
+        // rounds up to one 4 ms slot.
+        assert_eq!(cushion_slots(NS_PER_MS, Some(5)), 5);
+        assert_eq!(cushion_slots(4 * NS_PER_MS, Some(1)), 1);
+        assert_eq!(cushion_slots(4 * NS_PER_MS, Some(5)), 2);
+        // The legacy default is four slots at either packet time.
+        assert_eq!(cushion_slots(4 * NS_PER_MS, None), 4);
+        assert_eq!(resolve_send_lead_ns(4 * NS_PER_MS, None), 2_000_000);
+        // Send lead can be lowered independently, including to zero.
+        assert_eq!(resolve_send_lead_ns(NS_PER_MS, Some(250)), 250_000);
+        assert_eq!(resolve_send_lead_ns(NS_PER_MS, Some(0)), 0);
     }
 
     #[test]
@@ -2192,10 +2256,13 @@ mod tests {
     }
 
     #[test]
-    fn the_catch_up_budget_matches_the_cushion_window() {
-        // 4 ms of budget is four 1 ms slots: exactly what the cushion can hold.
-        assert_eq!(CATCH_UP_BUDGET_NS, 4 * NS_PER_MS);
-        assert_eq!(catch_up_slots(1_000_000, CATCH_UP_BUDGET_NS), 4);
-        assert_eq!(catch_up_slots(4_000_000, CATCH_UP_BUDGET_NS), 1);
+    fn the_default_catch_up_budget_matches_the_cushion_window() {
+        let default_ns = i128::from(crate::config::DEFAULT_CUSHION_MS) * NS_PER_MS;
+        assert_eq!(crate::config::DEFAULT_CUSHION_MS, 4);
+        assert_eq!(cushion_slots(NS_PER_MS, None), DEFAULT_CUSHION_SLOTS);
+        assert_eq!(catch_up_slots(1_000_000, default_ns, 4), 4);
+        assert_eq!(catch_up_slots(4_000_000, default_ns, 4), 1);
+        // A wider configured cushion permits a correspondingly wider batch.
+        assert_eq!(catch_up_slots(1_000_000, 8 * NS_PER_MS, 8), 8);
     }
 }

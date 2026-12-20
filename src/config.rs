@@ -9,8 +9,12 @@
 use crate::{
     ptp,
     rtp::{Encoding, Flow},
-    session::{Config as SessionConfig, Pacing},
-    time::{PacketTiming, SUPPORTED_PACKET_TIMES_US, SUPPORTED_SAMPLE_RATES, TimestampMode},
+    session::{
+        Config as SessionConfig, Pacing, catch_up_slots, cushion_slots, resolve_send_lead_ns,
+    },
+    time::{
+        NS_PER_MS, PacketTiming, SUPPORTED_PACKET_TIMES_US, SUPPORTED_SAMPLE_RATES, TimestampMode,
+    },
 };
 use std::{
     fmt,
@@ -33,6 +37,8 @@ pub const DEFAULT_SAP_ADDRESS: Ipv4Addr = Ipv4Addr::new(224, 2, 127, 254);
 pub const DEFAULT_SAP_INTERVAL_MS: u32 = 30_000;
 pub const DEFAULT_BUFFER_MS: u32 = 100;
 pub const DEFAULT_PREBUFFER_MS: u32 = 10;
+/// Cushion budget used when `Config::cushion_ms` is `None` for catch-up.
+pub const DEFAULT_CUSHION_MS: u32 = 4;
 pub const DEFAULT_LOCK_TIMEOUT_MS: u32 = 8_000;
 pub const DEFAULT_SESSION_NAME: &str = "aes67-tx";
 
@@ -192,6 +198,16 @@ pub enum ConfigError {
     BufferSize(u32),
     /// Prebuffer is longer than the ring (or 1000 ms) and must be non-zero.
     PrebufferSize(u32),
+    /// Ring cushion is zero or leaves no room for one packet in the ring.
+    Cushion {
+        ms: u32,
+        slot_us: u32,
+        capacity_frames: usize,
+    },
+    /// Catch-up budget exceeds the actual resolved cushion duration.
+    CatchUp { ms: u32, max_ms: u32 },
+    /// Send lead is longer than one packet slot.
+    SendLead { us: u32, max_us: u32 },
     /// PTP lock timeout is outside 100..=120000 ms.
     LockTimeout(u32),
     /// Holdover is neither disabled (0) nor in 1000..=3000 ms.
@@ -285,6 +301,20 @@ impl fmt::Display for ConfigError {
             Self::BufferSize(ms) => write!(f, "ring buffer {ms} ms is outside 8..=1024 ms"),
             Self::PrebufferSize(ms) => {
                 write!(f, "prebuffer {ms} ms is zero or longer than the ring")
+            }
+            Self::Cushion {
+                ms,
+                slot_us,
+                capacity_frames,
+            } => write!(
+                f,
+                "cushion {ms} ms ({slot_us} us slots) does not fit the {capacity_frames}-frame ring with one packet free"
+            ),
+            Self::CatchUp { ms, max_ms } => {
+                write!(f, "catch-up {ms} ms exceeds the {max_ms} ms cushion")
+            }
+            Self::SendLead { us, max_us } => {
+                write!(f, "send lead {us} us exceeds the {max_us} us packet slot")
             }
             Self::LockTimeout(ms) => write!(f, "lock timeout {ms} ms is outside 100..=120000 ms"),
             Self::Holdover(ms) => write!(f, "holdover {ms} ms must be 0 or 1000..=3000 ms"),
@@ -399,6 +429,29 @@ pub struct Config {
     pub buffer_ms: u32,
     /// PCM prebuffer in milliseconds. `None` selects `min(10, buffer_ms)`.
     pub prebuffer_ms: Option<u32>,
+    /// Ring cushion after the prebuffer gate opens, in milliseconds.
+    ///
+    /// The gate holds consumption for this long (rounded up to whole packet
+    /// slots, never below one slot) before draining the first packet. It is
+    /// the sender's late-wake tolerance and adds to latency 1:1. `None` keeps
+    /// the legacy four-slot cushion: 4 ms at 1 ms ptime, 16 ms at 4 ms ptime.
+    /// `Some(ms)` must be non-zero and leave room for one packet in `buffer_ms`.
+    pub cushion_ms: Option<u32>,
+    /// Maximum catch-up budget for one late wake, in milliseconds.
+    ///
+    /// `None` uses `cushion_ms`, or 4 ms when the cushion is `None`. The budget
+    /// is floored to whole slots and never exceeds the resolved cushion in
+    /// slots. `Some(0)` disables extra catch-up: only the current due slot is
+    /// sent and older ones are dropped. Otherwise it must not exceed the
+    /// cushion's actual duration (after slot rounding).
+    pub catch_up_ms: Option<u32>,
+    /// Send lead ahead of each packet's grid instant, in microseconds.
+    ///
+    /// `None` keeps the legacy policy `min(slot, 2 ms)` (1 ms at 1 ms ptime,
+    /// 2 ms at 4 ms ptime). `Some(us)` must not exceed one packet slot; zero
+    /// sends on the grid instant. A lead moves arrival earlier, not the RTP
+    /// timestamp, and is the sender's headroom for a late wake-up.
+    pub send_lead_us: Option<u32>,
     /// Maximum time to wait for PTP lock at start, 100..=120000 ms; default
     /// 8000.
     pub lock_timeout_ms: u32,
@@ -415,8 +468,8 @@ pub struct Config {
     /// and on transitions). Default false; PCM accounting is skipped while
     /// off.
     pub diagnostics: bool,
-    /// Let the sample-clock servo resample the ring to keep the 4 ms cushion
-    /// level (default true). `false` keeps measuring it but drains at the
+    /// Let the sample-clock servo resample the ring to keep the configured
+    /// cushion level (default true). `false` keeps measuring it but drains at the
     /// nominal packet rate; this is a diagnostic mode.
     pub clock_servo: bool,
 }
@@ -447,6 +500,9 @@ impl Default for Config {
             timestamp_mode: TimestampMode::Auto,
             buffer_ms: DEFAULT_BUFFER_MS,
             prebuffer_ms: None,
+            cushion_ms: None,
+            catch_up_ms: None,
+            send_lead_us: None,
             lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
             ptp: ptp::Config::default(),
             holdover_ms: 0,
@@ -568,6 +624,50 @@ impl Config {
         if prebuffer_ms == 0 || prebuffer_ms > buffer_ms.min(1000) {
             return Err(ConfigError::PrebufferSize(prebuffer_ms));
         }
+        let slot_us = timing.packet_time_us();
+        let slot_ms = slot_us / 1_000;
+        let slot_period_ns = timing.slot_period_ns();
+        let capacity_frames = buffer_ms as usize * self.sample_rate as usize / 1000;
+        if self.cushion_ms == Some(0) {
+            return Err(ConfigError::Cushion {
+                ms: 0,
+                slot_us,
+                capacity_frames,
+            });
+        }
+        let cushion_slots = cushion_slots(slot_period_ns, self.cushion_ms);
+        let cushion_ms = cushion_slots * slot_ms;
+        let cushion_frames = cushion_slots as usize * timing.samples_per_packet() as usize;
+        if cushion_frames.saturating_add(timing.samples_per_packet() as usize) > capacity_frames {
+            return Err(ConfigError::Cushion {
+                ms: cushion_ms,
+                slot_us,
+                capacity_frames,
+            });
+        }
+        let catch_up_ms = self
+            .catch_up_ms
+            .unwrap_or(self.cushion_ms.unwrap_or(DEFAULT_CUSHION_MS));
+        if catch_up_ms > cushion_ms {
+            return Err(ConfigError::CatchUp {
+                ms: catch_up_ms,
+                max_ms: cushion_ms,
+            });
+        }
+        let catch_up_slots = catch_up_slots(
+            slot_period_ns,
+            i128::from(catch_up_ms) * NS_PER_MS,
+            cushion_slots,
+        );
+        if let Some(us) = self.send_lead_us
+            && us > slot_us
+        {
+            return Err(ConfigError::SendLead {
+                us,
+                max_us: slot_us,
+            });
+        }
+        let lead_ns = resolve_send_lead_ns(slot_period_ns, self.send_lead_us);
         if !(100..=120_000).contains(&self.lock_timeout_ms) {
             return Err(ConfigError::LockTimeout(self.lock_timeout_ms));
         }
@@ -799,6 +899,9 @@ impl Config {
             name: self.name,
             capacity: buffer_ms as usize * self.sample_rate as usize / 1000,
             prebuffer: prebuffer_ms as usize * self.sample_rate as usize / 1000,
+            cushion_slots,
+            catch_up_slots,
+            lead_ns,
             ptp,
             mode: self.timestamp_mode,
             lock_timeout: Duration::from_millis(u64::from(self.lock_timeout_ms)),
@@ -1473,6 +1576,106 @@ mod tests {
         let mut nine = Config::new(9);
         nine.flows = rows;
         assert_eq!(nine.validate(), Err(ConfigError::FlowCount(9)));
+    }
+
+    #[test]
+    fn latency_controls_are_validated_and_resolved() {
+        let default = resolve_config(Config::new(2));
+        assert_eq!(default.cushion_slots, 4);
+        assert_eq!(default.catch_up_slots, 4);
+        assert_eq!(default.lead_ns, 1_000_000);
+
+        let mut tuned = Config::new(2);
+        tuned.cushion_ms = Some(2);
+        tuned.catch_up_ms = Some(1);
+        tuned.send_lead_us = Some(250);
+        let resolved = resolve_config(tuned);
+        assert_eq!(resolved.cushion_slots, 2);
+        assert_eq!(resolved.catch_up_slots, 1);
+        assert_eq!(resolved.lead_ns, 250_000);
+
+        // With no explicit catch-up budget it follows the configured cushion.
+        let mut follow = Config::new(2);
+        follow.cushion_ms = Some(6);
+        let resolved = resolve_config(follow);
+        assert_eq!(resolved.cushion_slots, 6);
+        assert_eq!(resolved.catch_up_slots, 6);
+        // Zero disables extra catch-up slots; the current slot still goes out.
+        let mut disabled = Config::new(2);
+        disabled.cushion_ms = Some(2);
+        disabled.catch_up_ms = Some(0);
+        assert_eq!(resolve_config(disabled).catch_up_slots, 0);
+
+        let mut zero = Config::new(2);
+        zero.cushion_ms = Some(0);
+        assert!(matches!(
+            zero.validate(),
+            Err(ConfigError::Cushion { ms: 0, .. })
+        ));
+        // The cushion must leave room for one packet in the ring.
+        let mut too_big = Config::new(2);
+        too_big.buffer_ms = 8;
+        too_big.cushion_ms = Some(8);
+        assert_eq!(
+            too_big.validate(),
+            Err(ConfigError::Cushion {
+                ms: 8,
+                slot_us: 1_000,
+                capacity_frames: 384,
+            })
+        );
+        let mut fits = Config::new(2);
+        fits.buffer_ms = 8;
+        fits.cushion_ms = Some(7);
+        assert_eq!(resolve_config(fits).cushion_slots, 7);
+
+        let mut over_catch = Config::new(2);
+        over_catch.cushion_ms = Some(2);
+        over_catch.catch_up_ms = Some(3);
+        assert_eq!(
+            over_catch.validate(),
+            Err(ConfigError::CatchUp { ms: 3, max_ms: 2 })
+        );
+
+        let mut over_lead = Config::new(2);
+        over_lead.send_lead_us = Some(1_001);
+        assert_eq!(
+            over_lead.validate(),
+            Err(ConfigError::SendLead {
+                us: 1_001,
+                max_us: 1_000,
+            })
+        );
+        over_lead.send_lead_us = Some(0);
+        assert_eq!(resolve_config(over_lead).lead_ns, 0);
+
+        // At 4 ms ptime the legacy cushion stays four slots and the legacy
+        // lead stays capped at 2 ms; an explicit cushion rounds up to slots.
+        let mut four = Config::new(2);
+        four.packet_time_us = 4_000;
+        let resolved = resolve_config(four);
+        assert_eq!(resolved.cushion_slots, 4);
+        assert_eq!(resolved.catch_up_slots, 1);
+        assert_eq!(resolved.lead_ns, 2_000_000);
+
+        let mut four_lead = Config::new(2);
+        four_lead.packet_time_us = 4_000;
+        four_lead.send_lead_us = Some(4_000);
+        assert_eq!(resolve_config(four_lead).lead_ns, 4_000_000);
+
+        let mut four_cushion = Config::new(2);
+        four_cushion.packet_time_us = 4_000;
+        four_cushion.cushion_ms = Some(4);
+        let resolved = resolve_config(four_cushion);
+        assert_eq!(resolved.cushion_slots, 1);
+        assert_eq!(resolved.catch_up_slots, 1);
+
+        let mut four_short = Config::new(2);
+        four_short.packet_time_us = 4_000;
+        four_short.cushion_ms = Some(1);
+        let resolved = resolve_config(four_short);
+        assert_eq!(resolved.cushion_slots, 1);
+        assert_eq!(resolved.catch_up_slots, 0);
     }
 
     #[test]

@@ -26,7 +26,8 @@
 //! One limit is physical and worth stating: the level can only be sampled once
 //! per send slot, so the block arrival phase inside a slot is invisible and the
 //! window mean moves in steps of one packet (48 frames), not smoothly. The loop
-//! holds the band within one slot of the 192..672 operating point and the
+//! holds the band within one slot of the configured operating point (192..672
+//! frames at the default four-slot cushion) and the
 //! correction hunts a few ppm around the true drift; finer than that would need
 //! sub-slot arrival times the send path never sees.
 //!
@@ -35,19 +36,30 @@
 //! path free of per-slot control work. With ppm = 0 the drain takes the integer
 //! fast path and is bit-identical to Ring::consume.
 
+#[cfg(test)]
+use super::DEFAULT_CUSHION_SLOTS;
 use crate::rtp::ring::Ring;
 
 /// Slots per measurement window: 500 ms at 1 ms ptime. 500 slots is fifty
 /// whole 10 ms host blocks, so the block sawtooth cancels exactly.
 pub(crate) const WINDOW_SLOTS: u32 = 500;
 
-/// Ring level the loop holds, in frames: the midpoint of the documented
-/// 192..672 frame band (192 at the block boundary trough, 672 just after a
-/// block lands).
-pub(crate) const TARGET_FRAMES: f64 = 432.0;
+/// Nominal host block the servo target is centred against. The level band for a
+/// cushion of C one-millisecond slots spans C * 48 .. C * 48 + 480 frames; this
+/// is the half-block term in its midpoint. A producer with a different block
+/// size still lands within one packet of the same target unless the block is
+/// larger than the cushion's remaining ring headroom.
+const HOST_BLOCK_FRAMES: f64 = 480.0;
+
+/// Ring level the loop holds for a resolved cushion, in frames: the midpoint of
+/// the steady-state band `cushion_frames .. cushion_frames + 480`. The default
+/// four-slot cushion gives 432 frames (192..672).
+pub(crate) fn target_frames(cushion_slots: u32, samples: usize) -> f64 {
+    cushion_slots as f64 * samples as f64 + HOST_BLOCK_FRAMES / 2.0
+}
 
 /// Hard limit on the drain correction, in ppm. Nominal host drift is tens of
-/// ppm and the 4 ms cushion tolerates far less than this.
+/// ppm and the configured cushion tolerates far less than this.
 pub(crate) const PPM_LIMIT: f64 = 200.0;
 
 /// Correction in ppm per frame of level error.
@@ -78,12 +90,11 @@ pub(crate) struct ClockServo {
     /// diagnostic mode that keeps the measurement but drains exactly one
     /// packet per slot; see `Config::clock_servo`.
     correction: bool,
-    /// The 192..672 operating point belongs to the 1 ms media profile: there a
-    /// 480-frame host block is exactly ten slots. At 4 ms ptime the same block
-    /// is two and a half slots, the identical gate holds a different band, and
-    /// a fixed 432-frame target would drain the ring into under-runs. The servo
-    /// therefore stays inert on that profile and the ring behaves exactly as
-    /// before.
+    /// The `cushion + 480` operating point belongs to the 1 ms media profile:
+    /// there a 480-frame host block is exactly ten slots. At 4 ms ptime the same
+    /// block is two and a half slots, the gate holds a different band, and the
+    /// servo therefore stays inert on that profile and the ring drains at one
+    /// packet per slot.
     engaged: bool,
     /// Interpolation source: one packet plus the extra frame it reads towards.
     /// Owned here so the per-slot path never allocates.
@@ -100,14 +111,14 @@ pub(crate) struct ClockServo {
     mean: f64,
     /// Completed windows, for diagnostics.
     windows: u64,
-    /// Sampled-mean image of TARGET_FRAMES: see new().
+    /// Sampled-mean image of the configured cushion target: see with_correction().
     target: f64,
 }
 
 impl ClockServo {
     #[cfg(test)]
     pub(crate) fn new(samples: usize, channels: usize, sample_rate: u32) -> Self {
-        Self::with_correction(samples, channels, sample_rate, true)
+        Self::with_correction(samples, channels, sample_rate, true, DEFAULT_CUSHION_SLOTS)
     }
 
     /// `correction = false` keeps measuring the level mean, windows and ppm
@@ -119,6 +130,7 @@ impl ClockServo {
         channels: usize,
         sample_rate: u32,
         correction: bool,
+        cushion_slots: u32,
     ) -> Self {
         Self {
             samples,
@@ -134,12 +146,13 @@ impl ClockServo {
             mean: 0.0,
             windows: 0,
             // The level is sampled before the slot drains, so each sample sits
-            // at the top of that slot's ramp. Over the 192..672 band those
-            // samples average 432 + samples/2 (456 at 48 samples per slot).
-            // Regulating the sampled mean to 432 itself would pull the whole
-            // band down by half a packet and eat half of the 4 ms cushion, so
-            // the loop holds the sampled-mean image of the 432-frame band.
-            target: TARGET_FRAMES + samples as f64 / 2.0,
+            // at the top of that slot's ramp. Over a `cushion .. cushion + 480`
+            // band those samples average the midpoint + samples/2 (432 + 24 =
+            // 456 at four slots and 48 samples per slot). Regulating the sampled
+            // mean to the midpoint itself would pull the whole band down by half
+            // a packet and eat half of the cushion, so the loop holds the
+            // sampled-mean image of the configured band.
+            target: target_frames(cushion_slots, samples) + samples as f64 / 2.0,
         }
     }
 
@@ -293,13 +306,14 @@ mod tests {
 
     /// End-to-end model of the send path: the host delivers a 480-frame block
     /// every 10 ms (stretched by producer_ppm), the start gate opens on one
-    /// whole block, consumption is held for CONSUME_DELAY_SLOTS slots and then
+    /// whole block, consumption is held for the configured cushion slots and then
     /// one servo-driven packet goes out per 1 ms slot -- the same harness shape
-    /// as the_gate_plus_the_four_slot_delay_holds_192_to_672_frames.
+    /// as `the_configured_cushion_sets_the_working_band`.
     struct Sim {
         ring: Ring,
         servo: ClockServo,
         producer_ppm: f64,
+        cushion_slots: u32,
         first: u64,
         next_block: f64,
         slot: u64,
@@ -321,10 +335,15 @@ mod tests {
 
     impl Sim {
         fn new(producer_ppm: f64) -> Self {
+            Self::with_cushion(producer_ppm, DEFAULT_CUSHION_SLOTS)
+        }
+
+        fn with_cushion(producer_ppm: f64, cushion_slots: u32) -> Self {
             Self {
                 ring: Ring::new(1440, 1),
-                servo: ClockServo::new(SAMPLES, 1, 48_000),
+                servo: ClockServo::with_correction(SAMPLES, 1, 48_000, true, cushion_slots),
                 producer_ppm,
+                cushion_slots,
                 first: 0,
                 next_block: 0.0,
                 slot: 0,
@@ -384,7 +403,7 @@ mod tests {
             }
             if !self.prebuffered && self.ring.frames() >= BLOCK {
                 self.prebuffered = true;
-                self.delay = super::super::CONSUME_DELAY_SLOTS;
+                self.delay = self.cushion_slots;
             }
             if self.prebuffered && self.delay > 0 {
                 self.delay -= 1;
@@ -522,8 +541,8 @@ mod tests {
         );
         let midpoint = (sim.low + sim.high) as f64 / 2.0;
         assert!(
-            (midpoint - TARGET_FRAMES).abs() <= SAMPLES as f64,
-            "the level band {}..{} is not centred on {TARGET_FRAMES}",
+            (midpoint - target_frames(DEFAULT_CUSHION_SLOTS, SAMPLES)).abs() <= SAMPLES as f64,
+            "the level band {}..{} is not centred on the configured target",
             sim.low,
             sim.high
         );
@@ -569,11 +588,49 @@ mod tests {
         );
         let midpoint = (sim.low + sim.high) as f64 / 2.0;
         assert!(
-            (midpoint - TARGET_FRAMES).abs() <= SAMPLES as f64,
-            "the level band {}..{} is not centred on {TARGET_FRAMES}",
+            (midpoint - target_frames(DEFAULT_CUSHION_SLOTS, SAMPLES)).abs() <= SAMPLES as f64,
+            "the level band {}..{} is not centred on the configured target",
             sim.low,
             sim.high
         );
+    }
+
+    #[test]
+    fn the_target_follows_the_configured_cushion_and_holds_custom_bands() {
+        assert_eq!(target_frames(4, SAMPLES), 432.0);
+        assert_eq!(target_frames(DEFAULT_CUSHION_SLOTS, SAMPLES), 432.0);
+        assert_eq!(target_frames(2, SAMPLES), 336.0);
+        let two = ClockServo::with_correction(SAMPLES, 1, 48_000, true, 2);
+        assert_eq!(two.target, target_frames(2, SAMPLES) + SAMPLES as f64 / 2.0);
+        for cushion_slots in [2u32, 8] {
+            let mut sim = Sim::with_cushion(20.0, cushion_slots);
+            sim.run(2 * MINUTE);
+            assert_eq!(
+                sim.underruns, 0,
+                "cushion {cushion_slots} slots starved while settling"
+            );
+            sim.reset_stats();
+            sim.run(MINUTE);
+            assert_eq!(
+                sim.underruns, 0,
+                "cushion {cushion_slots} slots starved after settling"
+            );
+            sim.run(3 * MINUTE);
+            let midpoint = (sim.low + sim.high) as f64 / 2.0;
+            let expected = target_frames(cushion_slots, SAMPLES);
+            assert!(
+                (midpoint - expected).abs() <= SAMPLES as f64,
+                "cushion {cushion_slots}: band {}..{} is not centred on {expected}",
+                sim.low,
+                sim.high
+            );
+            assert!(
+                (sim.mean() - sim.servo.target).abs() <= 4.0,
+                "cushion {cushion_slots}: settled mean {:.2} is not on {:.2}",
+                sim.mean(),
+                sim.servo.target
+            );
+        }
     }
 
     #[test]
