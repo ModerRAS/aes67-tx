@@ -10,10 +10,16 @@
 //! * packetization of interleaved `f32` PCM as big-endian L16 or L24 RTP over
 //!   one or more IPv4 flows (48 kHz, 1 ms or 4 ms packet time, 1..=8 channels
 //!   per flow, 1440-byte payload budget);
-//! * an exact rational packet grid with bounded catch-up, a four-slot (4 ms at
-//!   1 ms ptime) consume cushion and a fractional-drain sample-clock servo;
+//! * an exact rational packet grid with configurable consume cushion,
+//!   catch-up budget and send lead, plus a fractional-drain sample-clock servo;
 //! * SDP generation and optional RFC 2974 SAP announcements;
 //! * a safe session API: [`Sender`], configured with [`Config`].
+//!
+//! The default latency working point is the 1 ms profile: 10 ms host blocks,
+//! a four-slot consume cushion (4 ms at 1 ms ptime), a 4 ms catch-up budget and
+//! a send lead of `min(slot, 2 ms)`. [`Config::cushion_ms`],
+//! [`Config::catch_up_ms`] and [`Config::send_lead_us`] override these values;
+//! `None` keeps the historical default.
 //!
 //! ```no_run
 //! use aes67_tx::{Config, Sender};

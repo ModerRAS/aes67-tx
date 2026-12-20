@@ -1,5 +1,10 @@
 # aes67-tx
 
+[![CI](https://github.com/ModerRAS/aes67-tx/actions/workflows/ci.yml/badge.svg)](https://github.com/ModerRAS/aes67-tx/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/aes67-tx.svg)](https://crates.io/crates/aes67-tx)
+[![docs.rs](https://img.shields.io/docsrs/aes67-tx)](https://docs.rs/aes67-tx)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A standalone Rust library for the **sender** side of an AES67 / RTP audio stream.
 It was extracted from the AES67 output backend developed in NativeSpatialPipe
 (upstream PR #1, `ModerRAS/aes67-stack`, commit `f895635`) and reorganised as a
@@ -30,6 +35,22 @@ Not implemented: sampling rates other than 48 kHz, packet times other than 1/4 m
 RTCP, ST 2022-7 redundancy, hardware timestamping/PHC, PTP grandmaster or BMCA,
 mDNS, and an HTTP/RTSP SDP server. Hardware timestamp requests fail at start with
 `Error::TimestampingUnavailable`; `Auto` selects software timestamping.
+
+## Installation
+
+```toml
+[dependencies]
+aes67-tx = "0.1.0"
+```
+
+Or with Cargo:
+
+```sh
+cargo add aes67-tx
+```
+
+The crate has no third-party dependencies and supports Rust 1.88 and newer.
+It targets Windows and Linux.
 
 ## Quick start
 
@@ -300,25 +321,39 @@ kept.
 | `src/time/mod.rs` | Packet timing, clock fit/MediaClock, timestamp sources |
 | `src/net.rs` | Multicast interface, IP_TOS/DSCP helpers |
 | `tests/loopback.rs` | Localhost mock PTP grandmaster end-to-end test |
+| `examples/send_tone.rs` | Runnable CLI example: PTP-locked stereo test tone over RTP |
+| `.github/workflows/` | CI (lint, tests on Windows/Linux, MSRV, package) and tag publishing |
+| `CHANGELOG.md` | Release history |
 
 ## Building and testing
 
-No third-party dependencies; builds offline with a stable Rust toolchain that
-supports edition 2024 (developed and tested with Rust 1.99.1, x86_64 Windows).
+No third-party dependencies. The crate uses edition 2024 and let chains, with
+**MSRV Rust 1.88**; it is developed and tested with Rust 1.99.1. CI runs the
+format, lint, rustdoc and package checks and a test matrix for Windows and
+Linux, plus a minimum-Rust-version test job.
 
-```powershell
-cargo test --locked --offline
-cargo clippy --all-targets -- -D warnings
-cargo doc --no-deps
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --doc
+cargo doc --no-deps --locked
+cargo package --locked
 ```
 
 The suite covers PTP wire/follower behaviour, SDP, RTP payload/header layout,
 grid pacing, ring timelines, the clock servo, configuration validation and flow
 planning, plus a loopback end-to-end run of `Sender` driven by a mock PTP
 grandmaster that decodes the emitted L24 RTP packets and checks sequence,
-timestamp, SSRC, payload bytes and clean stop. Linux socket code paths are
-present in `net.rs`/`pacer.rs`; only the Windows build was exercised during the
-extraction.
+timestamp, SSRC, payload bytes and clean stop. A runnable example is in
+`examples/send_tone.rs`:
+
+```sh
+cargo run --release --example send_tone -- <local-ipv4> <destination-ipv4> [seconds]
+```
+
+It needs a PTPv2 master reachable on the selected interface; `Sender::new`
+returns `Error::LockTimeout` if none locks within the configured timeout.
 
 ## Relationship to NativeSpatialPipe and migration notes
 
@@ -328,7 +363,7 @@ extraction.
   **not** part of this library: this repository is the safe Rust core. The
   NativeSpatialPipe module was left untouched; wiring NativeSpatialPipe to this
   crate as its transport dependency is a separate integration step.
--- Wire behaviour, protocol defaults and validation rules were kept 1:1 for the
+- Wire behaviour, protocol defaults and validation rules were kept 1:1 for the
   default 1 ms profile. The latency controls (`cushion_ms`, `catch_up_ms`,
   `send_lead_us`) are now public `Config` fields whose defaults reproduce that
   profile (four-slot cushion, 4 ms catch-up budget, `min(slot, 2 ms)` lead).
@@ -344,3 +379,10 @@ extraction.
   - the C ABI's `frames_per_packet` cross-check, reserved bytes, pointer and
     size validation belong to the C wrapper and are not needed by Rust callers.
 - License: Apache-2.0 (same as the originating code); see `LICENSE`.
+
+## Versioning and releases
+
+The crate follows Semantic Versioning. Releases are cut by pushing a version
+tag `vX.Y.Z` whose version matches `Cargo.toml`: the publish workflow runs the
+checks, verifies and packages the crate, then publishes it to crates.io. See
+[CHANGELOG.md](CHANGELOG.md) for the release history.
